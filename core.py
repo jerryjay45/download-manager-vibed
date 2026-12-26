@@ -56,6 +56,22 @@ def install_command(missing):
     return None
 
 
+def aria2_options(job):
+    options = {"dir": job["folder"], "continue": "true", "split": "8", "max-connection-per-server": "8",
+               "auto-file-renaming": "false", "seed-time": "0"}
+    if rate := job.get("opts", {}).get("rate"):
+        options["max-download-limit"] = rate
+    return options
+
+
+def human_speed(rate):
+    for unit in ("B/s", "KiB/s", "MiB/s"):
+        if rate < 1024:
+            return f"{rate:.0f} {unit}" if unit == "B/s" else f"{rate:.1f} {unit}"
+        rate /= 1024
+    return f"{rate:.1f} GiB/s"
+
+
 def valid_url(url):
     parts = urlsplit(url)
     return parts.scheme == "magnet" or (parts.scheme in ("http", "https", "ftp") and bool(parts.netloc))
@@ -108,9 +124,6 @@ def build_command(job, tools):
     exe = tools[tool]
     opts = job.get("opts", {})
     rate = opts.get("rate")
-    if tool == "aria2c":
-        return [exe, "-c", "-x8", "-s8", "--summary-interval=1", "--console-log-level=warn",
-                "--auto-file-renaming=false", "--seed-time=0", *([f"--max-download-limit={rate}"] if rate else []), "-d", folder, url]
     if tool == "curl":
         return [exe, "-L", "--fail", "-C", "-", "-#", "--create-dirs",
                 *(["--limit-rate", rate] if rate else []),
@@ -143,11 +156,7 @@ def seconds(clock):
 def parse_progress(tool, line):
     """Return {percent, speed, eta} (any subset) for a line of tool output."""
     result = {}
-    if tool == "aria2c":
-        if not line.startswith("[#"):
-            return result
-        patterns = {"percent": r"\((\d+)%\)", "speed": r"DL:([\d.]+\w+)", "eta": r"ETA:(\w+)"}
-    elif tool == "curl":
+    if tool == "curl":
         patterns = {"percent": r"(\d+(?:\.\d+)?)%"}
     else:
         if not line.startswith("[download]"):
@@ -158,6 +167,4 @@ def parse_progress(tool, line):
             result[key] = match[1]
     if "percent" in result:
         result["percent"] = int(float(result["percent"]))
-    if tool == "aria2c" and "speed" in result:
-        result["speed"] += "/s"
     return result

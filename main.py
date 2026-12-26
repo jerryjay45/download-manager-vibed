@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 import core
+from aria2 import Aria2
 
 COLUMNS = ["Name", "Tool", "Progress", "Speed", "ETA", "Status"]
 NAME, TOOL, PROGRESS, SPEED, ETA, STATUS = range(6)
@@ -43,7 +44,12 @@ class MainWindow(QMainWindow):
         data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
         data.mkdir(parents=True, exist_ok=True)
         self.state_file = data / "queue.json"
+        self.gids = {}  # id(job) -> (job, aria2 download id)
+        self.aria2 = Aria2(self.tools["aria2c"], data)
         self._build_ui()
+        self.poll = QTimer(self, interval=500)
+        self.poll.timeout.connect(self._poll)
+        self.poll.start()
         self._load()
 
     def _build_ui(self):
@@ -200,9 +206,9 @@ class MainWindow(QMainWindow):
 
     def _schedule(self):
         for job in self.jobs:
-            if len(self.procs) >= self.limit.value():
+            if len(self.procs) + len(self.gids) >= self.limit.value():
                 break
-            if job["status"] == "Queued" and id(job) not in self.procs:
+            if job["status"] == "Queued" and id(job) not in self.procs and id(job) not in self.gids:
                 self._start(job)
 
     # Processes
@@ -218,6 +224,9 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             job.update(status="Failed", error=str(exc))
             self._refresh(job)
+            return
+        if job["tool"] == "aria2c" and not converting:
+            self._start_aria2(job)
             return
         if converting:
             # Skip files converted earlier; write to a .part file so a stopped run is never mistaken for done
@@ -251,6 +260,46 @@ class MainWindow(QMainWindow):
         self._refresh(job)
         proc.start(cmd[0], cmd[1:])
 
+    def _start_aria2(self, job):
+        try:
+            self.aria2.start()
+            gid = self.aria2.call("addUri", [job["url"]], core.aria2_options(job))
+        except OSError as exc:
+            job.update(status="Failed", error=str(exc))
+        else:
+            self.gids[id(job)] = (job, gid)
+            job.update(status="Downloading", error="")
+        self._refresh(job)
+
+    def _poll(self):
+        for job, gid in list(self.gids.values()):
+            try:
+                info = self.aria2.call("tellStatus", gid)
+            except OSError:
+                if self.aria2.proc.poll() is not None:
+                    job["error"] = "aria2c stopped unexpectedly"
+                    self._finished(job, 1)
+                continue
+            if info.get("followedBy"):  # magnet metadata hands over to the real download
+                self.gids[id(job)] = (job, info["followedBy"][0])
+                continue
+            total, done = int(info["totalLength"]), int(info["completedLength"])
+            speed = int(info["downloadSpeed"])
+            if total:
+                job["percent"] = done * 100 // total
+            job["speed"] = core.human_speed(speed)
+            left = (total - done) // speed if speed and total else None
+            job["eta"] = "" if left is None else f"{left // 3600}:{left // 60 % 60:02}:{left % 60:02}"
+            if path := info["files"][0]["path"]:
+                job["name"] = Path(path).name
+            if info["status"] == "complete":
+                self._finished(job, 0)
+            elif info["status"] in ("error", "removed"):
+                job["error"] = info.get("errorMessage", "")
+                self._finished(job, 1)
+            else:
+                self._refresh(job)
+
     def _read(self, job, proc):
         text = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
         for line in re.split(r"[\r\n]+", text):
@@ -273,7 +322,7 @@ class MainWindow(QMainWindow):
         self._refresh(job)
 
     def _finished(self, job, code):
-        if self.procs.pop(id(job), None) is None:
+        if self.procs.pop(id(job), None) is None and self.gids.pop(id(job), None) is None:
             return
         job.update(speed="", eta="")
         converting = job.get("phase") == "convert"
@@ -309,6 +358,13 @@ class MainWindow(QMainWindow):
         self._schedule()
 
     def _stop(self, job):
+        if entry := self.gids.get(id(job)):
+            try:
+                self.aria2.call("remove", entry[1])  # keeps the partial file for resuming
+            except OSError:
+                pass
+            self._finished(job, 1)
+            return
         if proc := self.procs.get(id(job)):
             pid = proc.processId()
             kill_tree(pid)
@@ -376,6 +432,11 @@ class MainWindow(QMainWindow):
             self._append(job)
 
     def closeEvent(self, event):
+        self.poll.stop()
+        for job, _ in self.gids.values():
+            job.update(status="Pausing", speed="", eta="")
+        self.gids.clear()
+        self.aria2.stop()
         for job in self.jobs:
             if proc := self.procs.get(id(job)):
                 job["status"] = "Pausing"
