@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QStandardPaths, Qt, QTimer
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
     QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -72,6 +72,29 @@ class MainWindow(QMainWindow):
         folder_row.addWidget(self.limit)
         layout.addLayout(folder_row)
 
+        checks = QHBoxLayout()
+        self.checks = {}
+        for key, label in (("playlist", "Whole playlist"), ("subs", "Subtitles"), ("thumbnail", "Thumbnail"),
+                           ("metadata", "Metadata"), ("sponsorblock", "Remove sponsors")):
+            self.checks[key] = QCheckBox(label)
+            checks.addWidget(self.checks[key])
+        self.langs = QLineEdit("en", placeholderText="Subtitle languages")
+        self.langs.setMaximumWidth(100)
+        checks.addWidget(self.langs)
+        checks.addStretch()
+        layout.addLayout(checks)
+
+        more = QHBoxLayout()
+        self.cookies = QComboBox()
+        self.cookies.addItems(["No cookies", "firefox", "chrome", "chromium", "brave", "edge", "opera", "vivaldi"])
+        self.rate = QLineEdit(placeholderText="Speed limit, e.g. 2M")
+        self.rate.setMaximumWidth(160)
+        self.extra = QLineEdit(placeholderText="Extra yt-dlp arguments")
+        more.addWidget(self.cookies)
+        more.addWidget(self.rate)
+        more.addWidget(self.extra, 1)
+        layout.addLayout(more)
+
         self.table = QTableWidget(0, len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -99,6 +122,12 @@ class MainWindow(QMainWindow):
         if folder := QFileDialog.getExistingDirectory(self, "Save downloads to", self.folder.text()):
             self.folder.setText(folder)
 
+    def _options(self):
+        opts = {key: box.isChecked() for key, box in self.checks.items()}
+        opts.update(langs=self.langs.text().strip(), rate=self.rate.text().strip(), extra=self.extra.text().strip(),
+                    cookies=self.cookies.currentText() if self.cookies.currentIndex() else "")
+        return opts
+
     # Queue
     def add(self):
         url = self.url.text().strip()
@@ -111,7 +140,17 @@ class MainWindow(QMainWindow):
         if not self.tools.get(tool):
             self.statusBar().showMessage(f"{tool} is not installed. See Missing tools.")
             return
+        opts = self._options()
+        if opts["rate"] and not re.fullmatch(r"\d+[KkMm]?", opts["rate"]):
+            self.statusBar().showMessage("Speed limit must look like 500K or 2M.")
+            return
+        try:
+            core.split_args(opts["extra"])
+        except ValueError:
+            self.statusBar().showMessage("Extra arguments have an unclosed quote.")
+            return
         self._append({
+            "opts": opts,
             "url": url, "tool": tool, "preset": self.preset.currentText(),
             "folder": os.path.abspath(os.path.expanduser(self.folder.text().strip() or "~/Downloads")),
             "name": core.filename_from_url(url) if tool != "yt-dlp" else url,
@@ -181,7 +220,7 @@ class MainWindow(QMainWindow):
         for line in re.split(r"[\r\n]+", text):
             line = line.strip()
             job.update(core.parse_progress(job["tool"], line))
-            if match := re.search(r'(?:Destination: |Merging formats into ")([^"]+)', line):
+            if match := re.search(r'(?:Destination: |Merging formats into "|\[download\] (?=.+ has already been))([^"]+?)(?= has already been|"|$)', line):
                 job["name"] = Path(match[1]).name
             if line.startswith("ERROR") or "[ERROR]" in line or line.startswith("curl:"):
                 job["error"] = line

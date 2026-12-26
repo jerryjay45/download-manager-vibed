@@ -1,5 +1,6 @@
 """Backend logic with no Qt imports: tool detection, commands, progress parsing."""
 import re
+import shlex
 import shutil
 import sys
 from pathlib import PurePosixPath
@@ -69,17 +70,46 @@ def filename_from_url(url):
     return name or "download"
 
 
+def split_args(text):
+    """Split extra arguments, keeping Windows backslashes. Raises ValueError on bad quoting."""
+    if sys.platform != "win32":
+        return shlex.split(text)
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split, lexer.escape, lexer.commenters = True, "", ""
+    return list(lexer)
+
+
+def ytdlp_options(opts):
+    args = ["--yes-playlist" if opts.get("playlist") else "--no-playlist"]
+    if opts.get("subs"):
+        args += ["--write-subs", "--write-auto-subs", "--sub-langs", opts.get("langs") or "en", "--embed-subs"]
+    if opts.get("thumbnail"):
+        args.append("--embed-thumbnail")
+    if opts.get("metadata"):
+        args += ["--embed-metadata", "--embed-chapters"]
+    if opts.get("sponsorblock"):
+        args += ["--sponsorblock-remove", "sponsor"]
+    if opts.get("cookies"):
+        args += ["--cookies-from-browser", opts["cookies"]]
+    if opts.get("rate"):
+        args += ["--limit-rate", opts["rate"]]
+    return args + split_args(opts.get("extra", ""))
+
+
 def build_command(job, tools):
     tool, url, folder = job["tool"], job["url"], job["folder"]
     exe = tools[tool]
+    opts = job.get("opts", {})
+    rate = opts.get("rate")
     if tool == "aria2c":
         return [exe, "-c", "-x8", "-s8", "--summary-interval=1", "--console-log-level=warn",
-                "--auto-file-renaming=false", "--seed-time=0", "-d", folder, url]
+                "--auto-file-renaming=false", "--seed-time=0", *([f"--max-download-limit={rate}"] if rate else []), "-d", folder, url]
     if tool == "curl":
         return [exe, "-L", "--fail", "-C", "-", "-#", "--create-dirs",
+                *(["--limit-rate", rate] if rate else []),
                 "-o", f"{folder}/{filename_from_url(url)}", "--url", url]
-    args = [exe, "--newline", "--progress", "--no-playlist", "-P", folder,
-            "-o", "%(title).200B [%(id)s].%(ext)s", *PRESETS[job["preset"]]]
+    args = [exe, "--newline", "--progress", "-P", folder,
+            "-o", "%(title).200B [%(id)s].%(ext)s", *PRESETS[job["preset"]], *ytdlp_options(opts)]
     if tools.get("aria2c") is None:
         args += ["--concurrent-fragments", "4"]
     return args + ["--", url]
