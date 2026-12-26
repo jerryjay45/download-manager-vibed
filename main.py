@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Download manager front end for yt-dlp, aria2 and curl."""
+import json
+import os
+import re
+import shutil
+import signal
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import QProcess, QStandardPaths, Qt, QTimer
+from PyQt6.QtWidgets import (
+    QAbstractItemView, QApplication, QComboBox, QFileDialog, QHBoxLayout, QHeaderView,
+    QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSpinBox,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+import core
+
+COLUMNS = ["Name", "Tool", "Progress", "Speed", "ETA", "Status"]
+NAME, TOOL, PROGRESS, SPEED, ETA, STATUS = range(6)
+
+
+def kill_tree(pid, force=False):
+    if sys.platform == "win32":
+        QProcess.startDetached("taskkill", ["/PID", str(pid), "/T", "/F"])
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Download Manager")
+        self.resize(900, 480)
+        self.tools = core.find_tools()
+        self.jobs = []
+        self.procs = {}  # id(job) -> QProcess
+        data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
+        data.mkdir(parents=True, exist_ok=True)
+        self.state_file = data / "queue.json"
+        self._build_ui()
+        self._load()
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+
+        add_row = QHBoxLayout()
+        self.url = QLineEdit(placeholderText="Paste a link")
+        self.url.returnPressed.connect(self.add)
+        self.tool = QComboBox()
+        self.tool.addItems(["Auto", "yt-dlp", "aria2c", "curl"])
+        self.preset = QComboBox()
+        self.preset.addItems(core.PRESETS)
+        add_row.addWidget(self.url, 1)
+        add_row.addWidget(self.tool)
+        add_row.addWidget(self.preset)
+        add_row.addWidget(self._button("Add", self.add))
+        layout.addLayout(add_row)
+
+        folder_row = QHBoxLayout()
+        self.folder = QLineEdit(str(Path.home() / "Downloads"))
+        self.limit = QSpinBox(minimum=1, maximum=10, value=3, prefix="At once: ")
+        self.limit.valueChanged.connect(lambda _: self._schedule())
+        folder_row.addWidget(self.folder, 1)
+        folder_row.addWidget(self._button("Choose folder", self._choose_folder))
+        folder_row.addWidget(self.limit)
+        layout.addLayout(folder_row)
+
+        self.table = QTableWidget(0, len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(NAME, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table)
+
+        actions = QHBoxLayout()
+        for label, slot in (("Pause", self.pause), ("Resume", self.resume),
+                            ("Remove", self.remove), ("Missing tools", self.show_missing)):
+            actions.addWidget(self._button(label, slot))
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        missing = [t for t, path in self.tools.items() if not path]
+        if missing:
+            self.statusBar().showMessage("Not found: " + ", ".join(missing))
+
+    def _button(self, label, slot):
+        button = QPushButton(label)
+        button.clicked.connect(lambda _: slot())
+        return button
+
+    def _choose_folder(self):
+        if folder := QFileDialog.getExistingDirectory(self, "Save downloads to", self.folder.text()):
+            self.folder.setText(folder)
+
+    # Queue
+    def add(self):
+        url = self.url.text().strip()
+        if not core.valid_url(url):
+            self.statusBar().showMessage("Enter an http, https, ftp or magnet link.")
+            return
+        tool = self.tool.currentText()
+        if tool == "Auto":
+            tool = core.pick_tool(url, self.tools)
+        if not self.tools.get(tool):
+            self.statusBar().showMessage(f"{tool} is not installed. See Missing tools.")
+            return
+        self._append({
+            "url": url, "tool": tool, "preset": self.preset.currentText(),
+            "folder": os.path.abspath(os.path.expanduser(self.folder.text().strip() or "~/Downloads")),
+            "name": core.filename_from_url(url) if tool != "yt-dlp" else url,
+            "status": "Queued", "percent": 0, "error": "",
+        })
+        self.url.clear()
+        self._save()
+        self._schedule()
+
+    def _append(self, job):
+        row = self.table.rowCount()
+        self.jobs.append(job)
+        self.table.insertRow(row)
+        for column in range(len(COLUMNS)):
+            self.table.setItem(row, column, QTableWidgetItem())
+        self.table.setCellWidget(row, PROGRESS, QProgressBar())
+        self._refresh(job)
+
+    def _refresh(self, job):
+        row = next((i for i, j in enumerate(self.jobs) if j is job), None)
+        if row is None:
+            return
+        for column, key in ((NAME, "name"), (TOOL, "tool"), (SPEED, "speed"), (ETA, "eta"), (STATUS, "status")):
+            self.table.item(row, column).setText(job.get(key, ""))
+        self.table.item(row, STATUS).setToolTip(job.get("error", ""))
+        self.table.cellWidget(row, PROGRESS).setValue(job["percent"])
+
+    def _selected(self):
+        return [self.jobs[i.row()] for i in self.table.selectionModel().selectedRows()]
+
+    def _schedule(self):
+        for job in self.jobs:
+            if len(self.procs) >= self.limit.value():
+                break
+            if job["status"] == "Queued" and id(job) not in self.procs:
+                self._start(job)
+
+    # Processes
+    def _start(self, job):
+        if not self.tools.get(job["tool"]):
+            job.update(status="Failed", error=f"{job['tool']} is not installed")
+            self._refresh(job)
+            return
+        try:
+            os.makedirs(job["folder"], exist_ok=True)
+        except OSError as exc:
+            job.update(status="Failed", error=str(exc))
+            self._refresh(job)
+            return
+        cmd = core.build_command(job, self.tools)
+        # setsid gives the tool its own process group, so ffmpeg children stop with it
+        if sys.platform != "win32" and (setsid := shutil.which("setsid")):
+            cmd = [setsid, *cmd]
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(lambda: self._read(job, proc))
+        proc.finished.connect(lambda code, _: self._finished(job, code))
+        proc.errorOccurred.connect(
+            lambda e: e == QProcess.ProcessError.FailedToStart and self._finished(job, 127))
+        self.procs[id(job)] = proc
+        job.update(status="Downloading", error="")
+        self._refresh(job)
+        proc.start(cmd[0], cmd[1:])
+
+    def _read(self, job, proc):
+        text = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
+        for line in re.split(r"[\r\n]+", text):
+            line = line.strip()
+            job.update(core.parse_progress(job["tool"], line))
+            if match := re.search(r'(?:Destination: |Merging formats into ")([^"]+)', line):
+                job["name"] = Path(match[1]).name
+            if line.startswith("ERROR") or "[ERROR]" in line or line.startswith("curl:"):
+                job["error"] = line
+        self._refresh(job)
+
+    def _finished(self, job, code):
+        if self.procs.pop(id(job), None) is None:
+            return
+        job.update(speed="", eta="")
+        if job["status"] == "Pausing":
+            job["status"] = "Paused"
+        elif job["status"] != "Removed":
+            if code == 0:
+                job.update(status="Done", percent=100)
+            else:
+                job.update(status="Failed", error=job["error"] or f"Exit code {code}")
+        self._refresh(job)
+        self._save()
+        self._schedule()
+
+    def _stop(self, job):
+        if proc := self.procs.get(id(job)):
+            pid = proc.processId()
+            kill_tree(pid)
+            QTimer.singleShot(3000, lambda: self.procs.get(id(job)) is proc and kill_tree(pid, True))
+
+    def pause(self):
+        for job in self._selected():
+            if job["status"] == "Queued":
+                job["status"] = "Paused"
+            elif job["status"] == "Downloading":
+                job["status"] = "Pausing"
+                self._stop(job)
+            self._refresh(job)
+        self._save()
+
+    def resume(self):
+        for job in self._selected():
+            if job["status"] in ("Paused", "Failed"):
+                job["status"] = "Queued"
+                self._refresh(job)
+        self._schedule()
+
+    def remove(self):
+        """Remove rows from the list. Files on disk are kept."""
+        for job in self._selected():
+            row = next(i for i, j in enumerate(self.jobs) if j is job)
+            job["status"] = "Removed"
+            self._stop(job)
+            del self.jobs[row]
+            self.table.removeRow(row)
+        self._save()
+
+    def show_missing(self):
+        missing = [t for t, path in self.tools.items() if not path]
+        if not missing:
+            QMessageBox.information(self, "Missing tools", "All tools are installed.")
+            return
+        command = core.install_command(missing)
+        box = QMessageBox(self)
+        box.setWindowTitle("Missing tools")
+        box.setText("Not found: " + ", ".join(missing))
+        box.setInformativeText(
+            (f"Run this in a terminal, then restart the app:\n\n{command}\n\n" if command else "")
+            + "Anything not in the command must be installed from its project website.")
+        copy = box.addButton("Copy command", QMessageBox.ButtonRole.ActionRole) if command else None
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if copy and box.clickedButton() is copy:
+            QApplication.clipboard().setText(command)
+
+    # Persistence
+    def _save(self):
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.jobs, indent=1), encoding="utf-8")
+        tmp.replace(self.state_file)
+
+    def _load(self):
+        try:
+            saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for job in saved:
+            if job["status"] in ("Downloading", "Pausing", "Queued"):
+                job["status"] = "Paused"
+            self._append(job)
+
+    def closeEvent(self, event):
+        for job in self.jobs:
+            if proc := self.procs.get(id(job)):
+                job["status"] = "Pausing"
+                kill_tree(proc.processId())
+        for proc in list(self.procs.values()):
+            if not proc.waitForFinished(3000):
+                kill_tree(proc.processId(), True)
+                proc.waitForFinished(1000)
+        for job in self.jobs:
+            if job["status"] == "Pausing":
+                job["status"] = "Paused"
+        self._save()
+        event.accept()
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setApplicationName("download-manager-vided")
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())

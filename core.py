@@ -1,0 +1,108 @@
+"""Backend logic with no Qt imports: tool detection, commands, progress parsing."""
+import re
+import shutil
+import sys
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
+
+TOOLS = ("yt-dlp", "aria2c", "curl", "ffmpeg", "deno")
+
+PACKAGES = {  # manager -> (command prefix, {tool: package})
+    "pacman": ("sudo pacman -S", {"aria2c": "aria2", "yt-dlp": "yt-dlp", "curl": "curl", "ffmpeg": "ffmpeg", "deno": "deno"}),
+    "apt": ("sudo apt install", {"aria2c": "aria2", "yt-dlp": "yt-dlp", "curl": "curl", "ffmpeg": "ffmpeg"}),
+    "dnf": ("sudo dnf install", {"aria2c": "aria2", "yt-dlp": "yt-dlp", "curl": "curl", "ffmpeg": "ffmpeg-free"}),
+    "zypper": ("sudo zypper install", {"aria2c": "aria2", "yt-dlp": "yt-dlp", "curl": "curl", "ffmpeg": "ffmpeg"}),
+    "winget": ("winget install", {"aria2c": "aria2.aria2", "yt-dlp": "yt-dlp.yt-dlp", "ffmpeg": "Gyan.FFmpeg", "deno": "DenoLand.Deno"}),
+}
+
+PRESETS = {
+    "Best video": ["-f", "bv*+ba/b", "--merge-output-format", "mkv"],
+    "MP4": ["-f", "bv*+ba/b", "-S", "ext:mp4:m4a", "--merge-output-format", "mp4"],
+    "1080p": ["-f", "bv*[height<=1080]+ba/b[height<=1080]", "--merge-output-format", "mp4", "-S", "ext:mp4:m4a"],
+    "720p": ["-f", "bv*[height<=720]+ba/b[height<=720]", "--merge-output-format", "mp4", "-S", "ext:mp4:m4a"],
+    "MP3": ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"],
+    "M4A": ["-f", "ba/b", "-x", "--audio-format", "m4a", "--audio-quality", "0"],
+}
+
+FILE_EXTENSIONS = set(
+    ".zip .7z .rar .gz .xz .zst .bz2 .tar .iso .img .exe .msi .deb .rpm .appimage .apk .dmg "
+    ".pdf .epub .bin .mp4 .mkv .webm .mp3 .flac .wav .jpg .jpeg .png".split()
+)
+
+
+def find_tools():
+    return {name: shutil.which(name) for name in TOOLS}
+
+
+def install_command(missing):
+    order = ["winget"] if sys.platform == "win32" else ["pacman", "apt", "dnf", "zypper"]
+    for manager in order:
+        if shutil.which(manager):
+            prefix, names = PACKAGES[manager]
+            wanted = [names[t] for t in missing if t in names]
+            if not wanted:
+                return None
+            if manager == "winget":  # one package per command
+                return "\n".join(f"{prefix} {p}" for p in wanted)
+            return f"{prefix} {' '.join(wanted)}"
+    return None
+
+
+def valid_url(url):
+    parts = urlsplit(url)
+    return parts.scheme == "magnet" or (parts.scheme in ("http", "https", "ftp") and bool(parts.netloc))
+
+
+def pick_tool(url, tools):
+    parts = urlsplit(url)
+    if parts.scheme == "magnet":
+        return "aria2c"
+    is_file = parts.scheme == "ftp" or PurePosixPath(parts.path).suffix.lower() in FILE_EXTENSIONS
+    if not is_file:
+        return "yt-dlp"
+    return "aria2c" if tools.get("aria2c") else "curl"
+
+
+def filename_from_url(url):
+    name = unquote(PurePosixPath(urlsplit(url).path).name)
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ")
+    return name or "download"
+
+
+def build_command(job, tools):
+    tool, url, folder = job["tool"], job["url"], job["folder"]
+    exe = tools[tool]
+    if tool == "aria2c":
+        return [exe, "-c", "-x8", "-s8", "--summary-interval=1", "--console-log-level=warn",
+                "--auto-file-renaming=false", "--seed-time=0", "-d", folder, url]
+    if tool == "curl":
+        return [exe, "-L", "--fail", "-C", "-", "-#", "--create-dirs",
+                "-o", f"{folder}/{filename_from_url(url)}", "--url", url]
+    args = [exe, "--newline", "--progress", "--no-playlist", "-P", folder,
+            "-o", "%(title).200B [%(id)s].%(ext)s", *PRESETS[job["preset"]]]
+    if tools.get("aria2c") is None:
+        args += ["--concurrent-fragments", "4"]
+    return args + ["--", url]
+
+
+def parse_progress(tool, line):
+    """Return {percent, speed, eta} (any subset) for a line of tool output."""
+    result = {}
+    if tool == "aria2c":
+        if not line.startswith("[#"):
+            return result
+        patterns = {"percent": r"\((\d+)%\)", "speed": r"DL:([\d.]+\w+)", "eta": r"ETA:(\w+)"}
+    elif tool == "curl":
+        patterns = {"percent": r"(\d+(?:\.\d+)?)%"}
+    else:
+        if not line.startswith("[download]"):
+            return result
+        patterns = {"percent": r"(\d+(?:\.\d+)?)%", "speed": r"at\s+([\d.]+\w+/s)", "eta": r"ETA\s+([\d:]+)"}
+    for key, pattern in patterns.items():
+        if match := re.search(pattern, line):
+            result[key] = match[1]
+    if "percent" in result:
+        result["percent"] = int(float(result["percent"]))
+    if tool == "aria2c" and "speed" in result:
+        result["speed"] += "/s"
+    return result
