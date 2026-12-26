@@ -326,7 +326,7 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    app.setApplicationName("download-manager-vided")
+    app.setApplicationName("download-manager-vibed")
     window = MainWindow()
     window.show()
     sys.exit(app.exec())

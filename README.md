@@ -1,4 +1,4 @@
-# download-manager-vided
+# download-manager-vibed
 
 A PyQt6 download queue for Linux and Windows that drives yt-dlp, aria2 and curl.
 
