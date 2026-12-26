@@ -6,6 +6,7 @@ import re
 import shutil
 import signal
 import sys
+import uuid
 from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QStandardPaths, Qt, QTimer
@@ -60,6 +61,12 @@ class MainWindow(QMainWindow):
         add_row.addWidget(self.url, 1)
         add_row.addWidget(self.tool)
         add_row.addWidget(self.preset)
+        self.quality = QComboBox()
+        self.quality.addItems(core.DNXHR)
+        self.quality.setToolTip("DNxHR quality")
+        self.quality.setEnabled(False)
+        self.preset.currentTextChanged.connect(lambda p: self.quality.setEnabled(p == core.RESOLVE))
+        add_row.addWidget(self.quality)
         add_row.addWidget(self._button("Add", self.add))
         layout.addLayout(add_row)
 
@@ -137,6 +144,15 @@ class MainWindow(QMainWindow):
         tool = self.tool.currentText()
         if tool == "Auto":
             tool = core.pick_tool(url, self.tools)
+        preset = self.preset.currentText()
+        if preset == core.RESOLVE:
+            if url.startswith("magnet:"):
+                self.statusBar().showMessage("The Resolve preset does not work with magnet links.")
+                return
+            if not self.tools.get("ffmpeg"):
+                self.statusBar().showMessage("The Resolve preset needs ffmpeg. See Missing tools.")
+                return
+            tool = "yt-dlp"  # also downloads direct video files
         if not self.tools.get(tool):
             self.statusBar().showMessage(f"{tool} is not installed. See Missing tools.")
             return
@@ -151,7 +167,8 @@ class MainWindow(QMainWindow):
             return
         self._append({
             "opts": opts,
-            "url": url, "tool": tool, "preset": self.preset.currentText(),
+            "url": url, "tool": tool, "preset": preset, "quality": self.quality.currentText(),
+            "phase": "download", "files": [], "paths_file": str(self.state_file.parent / f"{uuid.uuid4().hex}.paths"),
             "folder": os.path.abspath(os.path.expanduser(self.folder.text().strip() or "~/Downloads")),
             "name": core.filename_from_url(url) if tool != "yt-dlp" else url,
             "status": "Queued", "percent": 0, "error": "",
@@ -190,8 +207,10 @@ class MainWindow(QMainWindow):
 
     # Processes
     def _start(self, job):
-        if not self.tools.get(job["tool"]):
-            job.update(status="Failed", error=f"{job['tool']} is not installed")
+        converting = job.get("phase") == "convert"
+        needed = "ffmpeg" if converting else job["tool"]
+        if not self.tools.get(needed):
+            job.update(status="Failed", error=f"{needed} is not installed")
             self._refresh(job)
             return
         try:
@@ -200,7 +219,24 @@ class MainWindow(QMainWindow):
             job.update(status="Failed", error=str(exc))
             self._refresh(job)
             return
-        cmd = core.build_command(job, self.tools)
+        if converting:
+            # Skip files converted earlier; write to a .part file so a stopped run is never mistaken for done
+            while job["files"] and core.convert_output(job["files"][0]).exists():
+                job["files"].pop(0)
+            if not job["files"]:
+                job.update(status="Done", percent=100, speed="", eta="")
+                self._refresh(job)
+                self._save()
+                return
+            source = job["files"][0]
+            target = core.convert_output(source)
+            target.parent.mkdir(exist_ok=True)
+            job.update(name=target.name, percent=0, duration=0)
+            cmd = core.convert_command(self.tools["ffmpeg"], source, target.with_suffix(".part.mov"), job["quality"])
+        else:
+            if "paths_file" in job:
+                Path(job["paths_file"]).unlink(missing_ok=True)
+            cmd = core.build_command(job, self.tools)
         # setsid gives the tool its own process group, so ffmpeg children stop with it
         if sys.platform != "win32" and (setsid := shutil.which("setsid")):
             cmd = [setsid, *cmd]
@@ -211,7 +247,7 @@ class MainWindow(QMainWindow):
         proc.errorOccurred.connect(
             lambda e: e == QProcess.ProcessError.FailedToStart and self._finished(job, 127))
         self.procs[id(job)] = proc
-        job.update(status="Downloading", error="")
+        job.update(status="Converting" if converting else "Downloading", error="")
         self._refresh(job)
         proc.start(cmd[0], cmd[1:])
 
@@ -219,6 +255,16 @@ class MainWindow(QMainWindow):
         text = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
         for line in re.split(r"[\r\n]+", text):
             line = line.strip()
+            if job.get("phase") == "convert":
+                if match := re.search(r"Duration: ([\d:.]+)", line):
+                    job["duration"] = core.seconds(match[1])
+                elif (match := re.match(r"out_time=([\d:.]+)", line)) and job["duration"]:
+                    job["percent"] = min(99, int(core.seconds(match[1]) * 100 / job["duration"]))
+                elif line.startswith("speed="):
+                    job["speed"] = line[6:]
+                elif "Error" in line:
+                    job["error"] = line
+                continue
             job.update(core.parse_progress(job["tool"], line))
             if match := re.search(r'(?:Destination: |Merging formats into "|\[download\] (?=.+ has already been))([^"]+?)(?= has already been|"|$)', line):
                 job["name"] = Path(match[1]).name
@@ -230,10 +276,31 @@ class MainWindow(QMainWindow):
         if self.procs.pop(id(job), None) is None:
             return
         job.update(speed="", eta="")
+        converting = job.get("phase") == "convert"
+        if converting:
+            target = core.convert_output(job["files"][0])
+            part = target.with_suffix(".part.mov")
+            if code == 0 and part.exists():
+                part.replace(target)
+                job["files"].pop(0)
+            else:
+                part.unlink(missing_ok=True)
         if job["status"] == "Pausing":
             job["status"] = "Paused"
         elif job["status"] != "Removed":
-            if code == 0:
+            if code == 0 and not converting and job.get("preset") == core.RESOLVE:
+                try:
+                    lines = Path(job["paths_file"]).read_text(encoding="utf-8").splitlines()
+                    Path(job["paths_file"]).unlink()
+                except OSError:
+                    lines = []
+                if lines:
+                    job.update(phase="convert", files=list(dict.fromkeys(lines)), status="Queued", percent=0)
+                else:
+                    job.update(status="Failed", error="No downloaded file to convert")
+            elif code == 0 and converting and job["files"]:
+                job["status"] = "Queued"  # next file in the playlist
+            elif code == 0:
                 job.update(status="Done", percent=100)
             else:
                 job.update(status="Failed", error=job["error"] or f"Exit code {code}")
@@ -251,7 +318,7 @@ class MainWindow(QMainWindow):
         for job in self._selected():
             if job["status"] == "Queued":
                 job["status"] = "Paused"
-            elif job["status"] == "Downloading":
+            elif job["status"] in ("Downloading", "Converting"):
                 job["status"] = "Pausing"
                 self._stop(job)
             self._refresh(job)
@@ -304,7 +371,7 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError):
             return
         for job in saved:
-            if job["status"] in ("Downloading", "Pausing", "Queued"):
+            if job["status"] in ("Downloading", "Converting", "Pausing", "Queued"):
                 job["status"] = "Paused"
             self._append(job)
 

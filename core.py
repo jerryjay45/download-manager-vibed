@@ -3,7 +3,7 @@ import re
 import shlex
 import shutil
 import sys
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 TOOLS = ("yt-dlp", "aria2c", "curl", "ffmpeg", "deno")
@@ -23,6 +23,13 @@ PRESETS = {
     "720p": ["-f", "bv*[height<=720]+ba/b[height<=720]", "--merge-output-format", "mp4", "-S", "ext:mp4:m4a"],
     "MP3": ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"],
     "M4A": ["-f", "ba/b", "-x", "--audio-format", "m4a", "--audio-quality", "0"],
+}
+
+RESOLVE = "DaVinci Resolve"
+PRESETS[RESOLVE] = ["-f", "bv*+ba/b", "--merge-output-format", "mkv"]
+
+DNXHR = {  # quality -> pixel format
+    "hq": "yuv422p", "sq": "yuv422p", "lb": "yuv422p", "hqx": "yuv422p10le", "444": "yuv444p10le",
 }
 
 FILE_EXTENSIONS = set(
@@ -112,7 +119,25 @@ def build_command(job, tools):
             "-o", "%(title).200B [%(id)s].%(ext)s", *PRESETS[job["preset"]], *ytdlp_options(opts)]
     if tools.get("aria2c") is None:
         args += ["--concurrent-fragments", "4"]
+    if job["preset"] == RESOLVE:  # record final paths for the convert step
+        args += ["--print-to-file", "after_move:filepath", job["paths_file"]]
     return args + ["--", url]
+
+
+def convert_output(source):
+    source = Path(source)
+    return source.parent / "resolve_ready" / f"{source.stem}.mov"
+
+
+def convert_command(ffmpeg, source, target, quality):
+    return [ffmpeg, "-hide_banner", "-nostats", "-progress", "pipe:1", "-i", str(source),
+            "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "dnxhd", "-profile:v", f"dnxhr_{quality}",
+            "-pix_fmt", DNXHR[quality], "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", "-y", str(target)]
+
+
+def seconds(clock):
+    h, m, s = clock.split(":")
+    return int(h) * 3600 + int(m) * 60 + float(s)
 
 
 def parse_progress(tool, line):
